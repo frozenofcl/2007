@@ -1,0 +1,168 @@
+name: July 7
+
+# Note: GitHub automatically disables `schedule` workflows in public repositories
+# after 60 days without repository commits. Because this repo intentionally commits
+# only once per year on July 7, re-enable this workflow in the Actions tab (or via
+# the GitHub API / `gh workflow enable july-7.yml`) before July 7 each year if disabled.
+on:
+  schedule:
+    # 12:17 UTC = 17:47 IST (+0530) on July 7; stays on July 7 in both UTC and IST even with cron delays
+    - cron: "17 12 7 7 *"
+  workflow_dispatch:
+    inputs:
+      year:
+        description: "Target year YYYY (defaults to current year in Asia/Kolkata)"
+        required: false
+        type: string
+      dry_run:
+        description: "Mine and verify commit + tag SHA-1 without modifying refs or pushing"
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: "Create commit and tag even if a commit for the target year already exists"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: july-7
+  cancel-in-progress: false
+
+jobs:
+  july-7:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Determine target year and check idempotency
+        id: meta
+        env:
+          INPUT_YEAR: ${{ inputs.year }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_RUN: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_YEAR" ]; then
+            if ! [[ "$INPUT_YEAR" =~ ^[0-9]{4}$ ]] || [ "$INPUT_YEAR" -lt 2007 ] || [ "$INPUT_YEAR" -gt 2285 ]; then
+              echo "::error::Invalid target year '$INPUT_YEAR' (expected 2007..2285)"
+              exit 1
+            fi
+            TARGET_YEAR="$INPUT_YEAR"
+          else
+            TARGET_YEAR="$(TZ=Asia/Kolkata date +%Y)"
+          fi
+
+          LAST_YEAR="$(TZ=Asia/Kolkata git log -1 --format=%ad --date=format-local:%Y)"
+          HEAD_SHA="$(git rev-parse HEAD)"
+
+          echo "year=$TARGET_YEAR" >> "$GITHUB_OUTPUT"
+          echo "last_year=$LAST_YEAR" >> "$GITHUB_OUTPUT"
+
+          if [ "$LAST_YEAR" = "$TARGET_YEAR" ] && [ "$FORCE_RUN" != "true" ] && [ "$DRY_RUN" != "true" ]; then
+            echo "Commit for $TARGET_YEAR already exists at $HEAD_SHA; skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mine and push commit and tag
+        if: steps.meta.outputs.should_run == 'true'
+        env:
+          TARGET_YEAR: ${{ steps.meta.outputs.year }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_RUN: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          PARENT_SHA="$(git rev-parse HEAD)"
+          TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
+          AUTHOR_NAME="$(git log -1 --format=%an)"
+          AUTHOR_EMAIL="$(git log -1 --format=%ae)"
+          EXPECTED_PREFIX="77${TARGET_YEAR}7"
+
+          if [ "$DRY_RUN" != "true" ] && [ "$FORCE_RUN" != "true" ] && git rev-parse -q --verify "refs/tags/$TARGET_YEAR" >/dev/null; then
+            echo "::error::Tag $TARGET_YEAR already exists"
+            exit 1
+          fi
+
+          gcc -O3 -pthread -Wall -Wextra -Werror \
+            .github/scripts/mine_commit.c \
+            -o "$RUNNER_TEMP/mine_commit"
+
+          COMMIT_INFO="$("$RUNNER_TEMP/mine_commit" commit \
+            --tree "$TREE_SHA" \
+            --parent "$PARENT_SHA" \
+            --author "$AUTHOR_NAME" \
+            --email "$AUTHOR_EMAIL" \
+            --year "$TARGET_YEAR" \
+            --prefix "$EXPECTED_PREFIX" \
+            --out "$RUNNER_TEMP/commit_body.bin")"
+
+          echo "$COMMIT_INFO"
+          MINED_COMMIT_SHA="$(echo "$COMMIT_INFO" | awk -F= '/^SHA=/{print $2}')"
+          COMMITTER_TS="$(echo "$COMMIT_INFO" | awk -F= '/^COMMITTER_TS=/{print $2}')"
+
+          if [[ "$MINED_COMMIT_SHA" != "${EXPECTED_PREFIX}"* ]]; then
+            echo "::error::Mined commit SHA $MINED_COMMIT_SHA does not match prefix $EXPECTED_PREFIX"
+            exit 1
+          fi
+
+          TAG_INFO="$("$RUNNER_TEMP/mine_commit" tag \
+            --target "$MINED_COMMIT_SHA" \
+            --tag "$TARGET_YEAR" \
+            --author "$AUTHOR_NAME" \
+            --email "$AUTHOR_EMAIL" \
+            --year "$TARGET_YEAR" \
+            --ts "$COMMITTER_TS" \
+            --prefix "$EXPECTED_PREFIX" \
+            --out "$RUNNER_TEMP/tag_body.bin")"
+
+          echo "$TAG_INFO"
+          MINED_TAG_SHA="$(echo "$TAG_INFO" | awk -F= '/^SHA=/{print $2}')"
+
+          if [[ "$MINED_TAG_SHA" != "${EXPECTED_PREFIX}"* ]]; then
+            echo "::error::Mined tag SHA $MINED_TAG_SHA does not match prefix $EXPECTED_PREFIX"
+            exit 1
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            VERIFIED_COMMIT="$(git hash-object -t commit --stdin < "$RUNNER_TEMP/commit_body.bin")"
+            VERIFIED_TAG="$(git hash-object -t tag --stdin < "$RUNNER_TEMP/tag_body.bin")"
+            if [ "$VERIFIED_COMMIT" != "$MINED_COMMIT_SHA" ] || [ "$VERIFIED_TAG" != "$MINED_TAG_SHA" ]; then
+              echo "::error::Git SHA mismatch during dry run"
+              exit 1
+            fi
+            {
+              echo "### Dry Run Succeeded"
+              echo "- Target year: \`$TARGET_YEAR\`"
+              echo "- Verified Commit: \`$VERIFIED_COMMIT\`"
+              echo "- Verified Tag: \`$VERIFIED_TAG\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          NEW_COMMIT_SHA="$(git hash-object -t commit -w --stdin < "$RUNNER_TEMP/commit_body.bin")"
+          NEW_TAG_SHA="$(git hash-object -t tag -w --stdin < "$RUNNER_TEMP/tag_body.bin")"
+          if [ "$NEW_COMMIT_SHA" != "$MINED_COMMIT_SHA" ] || [ "$NEW_TAG_SHA" != "$MINED_TAG_SHA" ]; then
+            echo "::error::Git SHA mismatch ($NEW_COMMIT_SHA / $NEW_TAG_SHA)"
+            exit 1
+          fi
+
+          git update-ref refs/heads/main "$NEW_COMMIT_SHA" "$PARENT_SHA"
+          git update-ref "refs/tags/$TARGET_YEAR" "$NEW_TAG_SHA"
+          git push origin refs/heads/main "refs/tags/$TARGET_YEAR"
+
+          {
+            echo "### July 7 — $TARGET_YEAR"
+            echo "- Commit: \`$NEW_COMMIT_SHA\`"
+            echo "- Tag \`$TARGET_YEAR\`: \`$NEW_TAG_SHA\`"
+            echo "- Parent: \`$PARENT_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
